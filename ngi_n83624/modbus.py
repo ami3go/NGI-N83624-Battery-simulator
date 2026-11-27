@@ -20,7 +20,7 @@ dependencies. Socket transport lives in :mod:`ngi_n83624.driver_modbus` (Phase 2
 from __future__ import annotations
 
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 __all__ = [
@@ -255,6 +255,26 @@ class RtuFraming:
             raise ValueError("RTU CRC mismatch")
         return body[0], body[1:]
 
+    def read_frame(self, read_exact: Callable[[int], bytes]) -> tuple[int, bytes]:
+        """Read and parse one RTU response frame from a byte stream.
+
+        RTU has no length field, so the frame length is derived from the function
+        code and, for ``0x03`` responses, the byte count:
+        ``2 (unit+FC) + 1 (byte count) + byte_count + 2 (CRC)`` for reads, ``8``
+        bytes for writes, and ``5`` bytes for an exception response.
+        """
+        head = read_exact(2)
+        function_code = head[1]
+        if function_code & 0x80:
+            return self.parse(head + read_exact(3))  # exception code + CRC
+        if function_code == 0x03:
+            byte_count_byte = read_exact(1)
+            tail = read_exact(byte_count_byte[0] + 2)  # data + CRC
+            return self.parse(head + byte_count_byte + tail)
+        if function_code == 0x10:
+            return self.parse(head + read_exact(6))  # address + count + CRC
+        raise ValueError(f"unexpected function code {function_code:#x}")
+
 
 class MbapFraming:
     """Standard Modbus TCP framing: 7-byte MBAP header + PDU (no CRC)."""
@@ -279,6 +299,20 @@ class MbapFraming:
         if length != 1 + len(frame) - 7:
             raise ValueError("MBAP length mismatch")
         return unit_id, frame[7:]
+
+    def read_frame(self, read_exact: Callable[[int], bytes]) -> tuple[int, bytes]:
+        """Read and parse one Modbus TCP frame from a byte stream.
+
+        The 7-byte MBAP header carries the length of the remaining bytes
+        (unit id + PDU), so ``length - 1`` PDU bytes follow the header.
+        """
+        header = read_exact(7)
+        protocol_id = struct.unpack(">H", header[2:4])[0]
+        if protocol_id != 0:
+            raise ValueError(f"MBAP protocol id must be 0, got {protocol_id}")
+        length = struct.unpack(">H", header[4:6])[0]
+        pdu = read_exact(length - 1)
+        return self.parse(header + pdu)
 
 
 # --------------------------------------------------------------------------- #

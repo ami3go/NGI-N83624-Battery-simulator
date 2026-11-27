@@ -296,3 +296,17 @@ def test_mbap_parse_rejects_short_frame_and_length_mismatch() -> None:
     frame = struct.pack(">HHHB", 0, 0, 99, 1) + b"\x03"
     with pytest.raises(ValueError, match="length mismatch"):
         MbapFraming().parse(frame)
+
+
+def test_rtu_read_frame_rejects_unexpected_function_code() -> None:
+    def read_exact(n: int) -> bytes:
+        return b"\x05" * n
+
+    with pytest.raises(ValueError, match="unexpected function code"):
+        RtuFraming().read_frame(read_exact)
+
+
+def test_mbap_read_frame_rejects_nonzero_protocol_id() -> None:
+    header = struct.pack(">HHHB", 1, 9, 2, 1)  # protocol id 9 (invalid)
+    with pytest.raises(ValueError, match="protocol id"):
+        MbapFraming().read_frame(lambda n: header)
