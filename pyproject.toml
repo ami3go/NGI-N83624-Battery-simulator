@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ngi-n83624-battery-simulator"
-version = "0.2.0"
+version = "0.3.0"
 description = "Production-oriented Python driver for the NGI N83624 battery simulator"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Alexandr Chasnyk" }]
-keywords = ["NGI", "N83624", "SCPI", "battery simulator", "instrument driver", "PyVISA", "serial"]
+keywords = ["NGI", "N83624", "SCPI", "Modbus", "battery simulator", "instrument driver", "PyVISA", "serial"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
