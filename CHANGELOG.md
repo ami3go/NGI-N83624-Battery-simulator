@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 - 2026-11-28
+
+### Added
+
+- Modbus-over-Ethernet driver (`N83624ModbusTcp` / `N83624ModbusUdp`) over TCP and UDP ports 7000–7024.
+- Modbus register map (60 registers) and pure-Python frame codec in `ngi_n83624/modbus.py`: CRC-16, low-word-first u32/i32/float32 encoding, FC 0x03/0x10 PDU builders, and RTU + MBAP framing.
+- High-level Modbus API mirroring the SCPI driver surface (voltage/current, output, measurement, mode, protection, fault simulation, factory reset, system settings, raw register access, and safe `shutdown()`).
+- Public `ngi_n83624` exports and legacy `n83624_06_05_class_modbus_*` import shims.
+- Golden-vector, fake-socket transport, and high-level behavior tests for the Modbus codec and drivers.
+- Modbus-over-Ethernet task specification and hardware-validation notes under `Docs/Driver/`.
+
 ## 0.2.0 - 2026-09-19
 
 ### Changed

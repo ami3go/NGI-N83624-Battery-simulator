@@ -6,13 +6,19 @@
 flowchart TB
     USER[User scripts / test automation] --> API[ngi_n83624 public API]
     LEGACY[N83624 historical import paths] --> API
-    API --> BASE[Shared N83624 behavior]
+    API --> BASE[Shared validated SCPI behavior]
+    API --> MBASE[Shared validated Modbus behavior]
     BASE --> TCP[N83624Tcp]
     BASE --> SERIAL[N83624Serial]
+    MBASE --> MTCP[N83624ModbusTcp]
+    MBASE --> MUDP[N83624ModbusUdp]
     TCP --> VISA[PyVISA TCPIP::SOCKET resource]
     SERIAL --> PYSERIAL[pyserial Serial]
+    MTCP --> SOCK[socket TCP]
+    MUDP --> SOCK[socket UDP]
     VISA --> HW[NGI N83624 battery simulator]
     PYSERIAL --> HW
+    SOCK --> HW
     HW --> DUT[DUT / BMS / battery test bench]
 ```
 
@@ -38,6 +44,16 @@ Every transport has a finite timeout and query retry count. Query exhaustion rai
 
 Files under `N83624/` remain available, but they are now thin shims over `ngi_n83624`. Common historical names such as `n83624_06_05_class_tcp`, `n83624_06_05_class`, and `storage` continue to resolve without preserving the broken duplicated implementation.
 
+### Modbus: one register model, two socket transports
+
+Modbus support is a parallel path rather than an extension of the SCPI base.
+`ngi_n83624/modbus.py` is a pure codec (register map, CRC-16, low-word-first
+u32/i32/float32 pack/unpack, FC `0x03`/`0x10` PDU builders, and RTU + MBAP framing)
+with no I/O. `_N83624ModbusBase` maps the validated high-level API onto register
+reads/writes, and `N83624ModbusTcp` / `N83624ModbusUdp` provide the socket
+transports. A channel is the Modbus unit id (1–24); framing is a strategy so the
+vendor's RTU-over-socket default can be swapped for standard MBAP.
+
 ## Package responsibilities
 
 ```text
@@ -57,6 +73,12 @@ ngi_n83624/exceptions.py
     typed validation, connection, communication, timeout, protocol,
     and short-circuit exceptions
 
+ngi_n83624/modbus.py
+    Modbus register map and frame codec (CRC, word order, PDU, framing)
+
+ngi_n83624/driver_modbus.py
+    socket transports and the validated Modbus high-level API
+
 N83624/*.py
     historical import compatibility only
 ```
@@ -73,6 +95,12 @@ unit/property tests
        +--> fake PyVISA resource manager/instrument
        |
        +--> fake pyserial endpoint
+       |
+       +--> Modbus codec golden vectors
+       |
+       +--> fake TCP/UDP socket transports
+       |
+       +--> Modbus high-level behavior
        |
        +--> timeout/retry/cleanup regressions
 ```
