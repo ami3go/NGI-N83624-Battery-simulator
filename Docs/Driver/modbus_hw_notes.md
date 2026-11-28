@@ -37,7 +37,9 @@ Each item lists the guide's ambiguity and what to record (raw hex please).
 ## 2. HIL validation checklist (`hardware` marker)
 
 Run each step with outputs off and the bench in a safe state; always finish with a
-safe shutdown.
+safe shutdown. An automated HIL test suite covering the full public API lives in
+`tests/test_modbus_hardware.py` (run with `pytest -m hardware`); the manual
+checklist below complements it for register-level and restart-confirmation checks.
 
 - [ ] Connect over TCP port 7000; read status (address 2).
 - [ ] Read voltage (6) and current (8); confirm engineering values and units (V, mA).
