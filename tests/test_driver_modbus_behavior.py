@@ -296,6 +296,19 @@ def test_set_protection_skips_none_values() -> None:
     assert driver.writes == [(1, addr("protection_ocp"), list(pack_float32(1000.0)))]
 
 
+def test_set_protection_rejects_negative_and_non_finite() -> None:
+    driver = DummyModbusDriver()
+    driver.working_channels = [1, 1]
+
+    with pytest.raises(N83624ValidationError):
+        driver.set_protection(ovp=-1.0)
+    with pytest.raises(N83624ValidationError):
+        driver.set_protection(ocp=float("inf"))
+    with pytest.raises(N83624ValidationError):
+        driver.set_protection(opp=float("nan"))
+    assert driver.writes == []
+
+
 def test_factory_reset_writes_channel_1() -> None:
     driver = DummyModbusDriver()
 

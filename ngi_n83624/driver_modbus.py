@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import socket
 import statistics
 import threading
@@ -67,8 +68,6 @@ __all__ = [
 DEFAULT_MODBUS_HOST = "192.168.0.123"
 DEFAULT_MODBUS_PORT = 7000
 
-_UNIT_ID_MAX = 248
-
 _MODE_VALUES = {"source": 0, "charge": 1, "soc": 3, "seq": 128}
 _CURRENT_RANGE_VALUES = {"high": 0, "low": 2, "auto": 3}
 _SAMPLING_RATE_VALUES = {"fast": 0, "medium": 1, "slow": 2}
@@ -78,10 +77,15 @@ _LANGUAGE_VALUES = {"chinese": 0, "english": 1}
 
 
 def _validate_unit_id(unit_id: int) -> int:
+    """Validate a unit id as a channel number (1..MAX_CHANNELS).
+
+    The guide allows Modbus ids up to 248, but only 1..24 correspond to N83624
+    channels, and this driver addresses a channel by its unit id.
+    """
     if isinstance(unit_id, bool) or not isinstance(unit_id, int):
         raise N83624ValidationError(f"unit id must be an integer, got {type(unit_id).__name__}")
-    if not 1 <= unit_id <= _UNIT_ID_MAX:
-        raise N83624ValidationError(f"unit id must be in range [1, {_UNIT_ID_MAX}], got {unit_id}")
+    if not 1 <= unit_id <= MAX_CHANNELS:
+        raise N83624ValidationError(f"unit id must be in range [1, {MAX_CHANNELS}], got {unit_id}")
     return unit_id
 
 
@@ -177,7 +181,7 @@ class _N83624ModbusBase:
             raise N83624ConnectionError("Modbus transport is not connected")
         return self.inst
 
-    def connect(self) -> str:
+    def connect(self) -> dict[str, Any]:
         with self._lock:
             if self.is_connected:
                 self.close()
@@ -194,7 +198,15 @@ class _N83624ModbusBase:
                     f"failed to connect to Modbus device {self.host}:{self.port}"
                 ) from exc
             self.inst = sock
-            return f"{self.host}:{self.port}"
+            try:
+                # Liveness check: read the status register for the default channel.
+                return self._decode_status(int(self._read_reg(self.unit_id, "status", "u32")))
+            except N83624Error as exc:
+                with contextlib.suppress(N83624Error):
+                    self.close()
+                raise N83624ConnectionError(
+                    f"connected to {self.host}:{self.port} but the status health check failed"
+                ) from exc
 
     def close(self) -> None:
         with self._lock:
@@ -220,33 +232,39 @@ class _N83624ModbusBase:
     def _read_response(self) -> tuple[int, bytes]:
         raise NotImplementedError
 
+    def _drain_input(self) -> None:
+        """Discard pending input before a retry; TCP overrides to avoid stale-response desync."""
+
     # -- transaction engine -------------------------------------------------- #
 
     def _transact(self, frame: bytes) -> tuple[int, bytes]:
-        self._require_connected()
-        last_error: Exception | None = None
-        for attempt in range(1, self.query_attempts + 1):
-            if self.send_delay_s:
-                time.sleep(self.send_delay_s)
-            try:
-                self._send_all(frame)
-                return self._read_response()
-            except N83624Error:
-                raise
-            except TimeoutError:
-                last_error = N83624TimeoutError(
-                    f"Modbus transaction timed out (attempt {attempt}/{self.query_attempts})"
-                )
-            except OSError as exc:
-                last_error = N83624CommunicationError(
-                    f"Modbus socket error (attempt {attempt}/{self.query_attempts}): {exc}"
-                )
-            except ValueError as exc:
-                # Malformed frame / CRC / bad function code: not worth retrying.
-                raise N83624ProtocolError(f"malformed Modbus response: {exc}") from exc
-            if attempt < self.query_attempts and self.retry_delay_s:
-                time.sleep(self.retry_delay_s)
-        raise last_error  # type: ignore[misc]  # non-None: loop always sets it on failure
+        with self._lock:
+            self._require_connected()
+            last_error: Exception | None = None
+            for attempt in range(1, self.query_attempts + 1):
+                if attempt > 1:
+                    self._drain_input()
+                if self.send_delay_s:
+                    time.sleep(self.send_delay_s)
+                try:
+                    self._send_all(frame)
+                    return self._read_response()
+                except N83624Error:
+                    raise
+                except TimeoutError:
+                    last_error = N83624TimeoutError(
+                        f"Modbus transaction timed out (attempt {attempt}/{self.query_attempts})"
+                    )
+                except OSError as exc:
+                    last_error = N83624CommunicationError(
+                        f"Modbus socket error (attempt {attempt}/{self.query_attempts}): {exc}"
+                    )
+                except ValueError as exc:
+                    # Malformed frame / CRC / bad function code: not worth retrying.
+                    raise N83624ProtocolError(f"malformed Modbus response: {exc}") from exc
+                if attempt < self.query_attempts and self.retry_delay_s:
+                    time.sleep(self.retry_delay_s)
+            raise last_error  # type: ignore[misc]  # non-None: loop always sets it on failure
 
     # -- register primitives ------------------------------------------------- #
 
@@ -263,8 +281,9 @@ class _N83624ModbusBase:
         address = _validate_address(address)
         if count < 1:
             raise N83624ValidationError(f"read count must be >= 1, got {count}")
-        frame = self._framing.build(unit_id, build_read_request(address, count))
-        unit, pdu = self._transact(frame)
+        with self._lock:
+            frame = self._framing.build(unit_id, build_read_request(address, count))
+            unit, pdu = self._transact(frame)
         if unit != unit_id:
             raise N83624ProtocolError(f"response unit id {unit} != requested {unit_id}")
         self._raise_if_exception(pdu)
@@ -276,8 +295,9 @@ class _N83624ModbusBase:
         registers = [int(word) & 0xFFFF for word in words]
         if not registers:
             raise N83624ValidationError("write requires at least one register")
-        frame = self._framing.build(unit_id, build_write_request(address, registers))
-        unit, pdu = self._transact(frame)
+        with self._lock:
+            frame = self._framing.build(unit_id, build_write_request(address, registers))
+            unit, pdu = self._transact(frame)
         if unit != unit_id:
             raise N83624ProtocolError(f"response unit id {unit} != requested {unit_id}")
         self._raise_if_exception(pdu)
@@ -287,12 +307,19 @@ class _N83624ModbusBase:
 
     # -- typed register helpers ---------------------------------------------- #
 
+    @staticmethod
+    def _lookup_register(name: str) -> Any:
+        try:
+            return REGISTER_MAP[name]
+        except KeyError as exc:
+            raise N83624ValidationError(f"unknown Modbus register {name!r}") from exc
+
     def _write_reg(self, channel: int, name: str, dtype: str, value: float | int) -> None:
-        register = REGISTER_MAP[name]
+        register = self._lookup_register(name)
         self._write_registers(channel, register.address, pack_value(dtype, value))
 
     def _read_reg(self, channel: int, name: str, dtype: str) -> float | int:
-        register = REGISTER_MAP[name]
+        register = self._lookup_register(name)
         words = self._read_registers(channel, register.address, 2)
         return unpack_value(dtype, words)
 
@@ -501,6 +528,11 @@ class _N83624ModbusBase:
         return averages
 
     def get_status(self, channel: int | None = None) -> dict[str, Any]:
+        """Read and decode the status register for one channel.
+
+        ``channel`` defaults to ``self.unit_id`` (the default channel), not the
+        working-channel range.
+        """
         resolved = self.unit_id if channel is None else validate_channel(channel, max_channels=self._max_channels)
         value = int(self._read_reg(resolved, "status", "u32"))
         return self._decode_status(value)
@@ -535,11 +567,19 @@ class _N83624ModbusBase:
         start, end = self._resolve_ch_range(start_ch, end_ch)
         for channel in range(start, end + 1):
             if ovp is not None:
-                self._write_reg(channel, "protection_ovp", "f32", float(range_check(ovp, 0.0, 1e9, "ovp")))
+                self._write_reg(channel, "protection_ovp", "f32", self._validate_protection(ovp, "ovp"))
             if ocp is not None:
-                self._write_reg(channel, "protection_ocp", "f32", float(range_check(ocp, 0.0, 1e9, "ocp")))
+                self._write_reg(channel, "protection_ocp", "f32", self._validate_protection(ocp, "ocp"))
             if opp is not None:
-                self._write_reg(channel, "protection_opp", "f32", float(range_check(opp, 0.0, 1e9, "opp")))
+                self._write_reg(channel, "protection_opp", "f32", self._validate_protection(opp, "opp"))
+
+    @staticmethod
+    def _validate_protection(value: float, name: str) -> float:
+        # The guide does not specify protection limits; require finite and non-negative.
+        checked = range_check(value, 0.0, math.inf, name)
+        if not math.isfinite(checked):
+            raise N83624ValidationError(f"{name} must be finite, got {value}")
+        return float(checked)
 
     def factory_reset(self) -> None:
         """Write 1 to the factory-reset register (channel 1; takes ~10 s)."""
@@ -606,7 +646,7 @@ class _N83624ModbusBase:
             self.out_off(start, end)
             for channel in range(start, end + 1):
                 self._write_reg(channel, "source_current_limit", "f32", 20.0)
-                self._write_reg(channel, "source_current_range", "u32", 0)
+                self._write_reg(channel, "source_current_range", "u32", _CURRENT_RANGE_VALUES["high"])
                 self._write_reg(channel, "source_voltage", "f32", voltage)
             self.out_on(start, end)
             values = self.get_voltage(start_ch=start, end_ch=end)
@@ -677,6 +717,23 @@ class N83624ModbusTcp(_N83624ModbusBase):
 
     def _read_response(self) -> tuple[int, bytes]:
         return self._framing.read_frame(self._recv_exact)
+
+    def _drain_input(self) -> None:
+        sock = self._require_connected()
+        try:
+            original_timeout = sock.gettimeout()
+        except (AttributeError, OSError):
+            return
+        try:
+            sock.settimeout(0.0)
+            while True:
+                try:
+                    if not sock.recv(4096):
+                        return  # peer closed
+                except BlockingIOError:
+                    return
+        finally:
+            sock.settimeout(original_timeout)
 
     def _recv_exact(self, count: int) -> bytes:
         chunks: list[bytes] = []

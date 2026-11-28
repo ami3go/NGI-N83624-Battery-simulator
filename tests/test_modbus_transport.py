@@ -119,9 +119,13 @@ def mbap_read_response(unit: int, words: list[int]) -> bytes:
 def make_tcp(*, responses=None, attempts=3, framing=None) -> tuple[N83624ModbusTcp, dict[str, Any]]:
     holder: dict[str, Any] = {}
 
+    # connect() performs a status health check on the default channel (unit 1).
+    health = rtu_read_response(1, [0, 0]) if framing is None else mbap_read_response(1, [0, 0])
+    all_responses = [health] + list(responses or [])
+
     def factory(*args: Any, **kwargs: Any) -> FakeStreamSocket:
         del kwargs
-        instance = FakeStreamSocket(responses)
+        instance = FakeStreamSocket(all_responses)
         holder["socket"] = instance
         holder["args"] = args
         return instance
@@ -141,9 +145,12 @@ def make_tcp(*, responses=None, attempts=3, framing=None) -> tuple[N83624ModbusT
 def make_udp(*, responses=None, attempts=3) -> tuple[N83624ModbusUdp, dict[str, Any]]:
     holder: dict[str, Any] = {}
 
+    health = rtu_read_response(1, [0, 0])
+    all_responses = [health] + list(responses or [])
+
     def factory(*args: Any, **kwargs: Any) -> FakeDatagramSocket:
         del kwargs
-        instance = FakeDatagramSocket(responses)
+        instance = FakeDatagramSocket(all_responses)
         holder["socket"] = instance
         holder["args"] = args
         return instance
@@ -166,8 +173,9 @@ def make_udp(*, responses=None, attempts=3) -> tuple[N83624ModbusUdp, dict[str, 
 def test_tcp_connect_configures_socket() -> None:
     driver, holder = make_tcp()
 
-    assert driver.connect() == "127.0.0.1:7000"
+    status = driver.connect()
 
+    assert status["output_on"] is False  # status register read back 0
     sock = holder["socket"]
     assert holder["args"] == (socket.AF_INET, socket.SOCK_STREAM)
     assert sock.timeout == 5.0
@@ -179,6 +187,7 @@ def test_tcp_read_registers_sends_frame_and_returns_words() -> None:
     words = [0x1234, 0x5678]
     driver, holder = make_tcp(responses=[rtu_read_response(2, words)])
     driver.connect()
+    holder["socket"].sent.clear()
 
     result = driver._read_registers(2, 6, 2)
 
@@ -190,6 +199,7 @@ def test_tcp_read_registers_sends_frame_and_returns_words() -> None:
 def test_tcp_write_registers_sends_frame() -> None:
     driver, holder = make_tcp(responses=[rtu_write_response(1, 20, 2)])
     driver.connect()
+    holder["socket"].sent.clear()
 
     driver._write_registers(1, 20, [1, 0])
 
@@ -211,6 +221,7 @@ def test_tcp_partial_reads_are_reassembled() -> None:
 def test_tcp_query_retries_then_raises_timeout() -> None:
     driver, holder = make_tcp(attempts=3)
     driver.connect()
+    holder["socket"].sent.clear()
     holder["socket"].timeout_on_recv = True
 
     with pytest.raises(N83624TimeoutError):
@@ -304,7 +315,8 @@ def test_udp_connect_and_read() -> None:
     words = [0x1234, 0x5678]
     driver, holder = make_udp(responses=[rtu_read_response(3, words)])
 
-    assert driver.connect() == "127.0.0.1:7000"
+    status = driver.connect()
+    assert status["output_on"] is False
 
     sock = holder["socket"]
     assert holder["args"] == (socket.AF_INET, socket.SOCK_DGRAM)
@@ -315,6 +327,7 @@ def test_udp_connect_and_read() -> None:
 def test_udp_write_registers_sends_datagram() -> None:
     driver, holder = make_udp(responses=[rtu_write_response(1, 20, 2)])
     driver.connect()
+    holder["socket"].sent.clear()
 
     driver._write_registers(1, 20, [1, 0])
 
@@ -342,7 +355,7 @@ def test_unit_id_is_validated() -> None:
     with pytest.raises(N83624ValidationError):
         driver._read_registers(0, 6, 2)
     with pytest.raises(N83624ValidationError):
-        driver._read_registers(249, 6, 2)
+        driver._read_registers(25, 6, 2)
 
 
 def test_register_address_must_be_even() -> None:
@@ -420,10 +433,67 @@ def test_close_error_raises_connection_error() -> None:
         7000,
         send_delay_s=0,
         retry_delay_s=0,
-        socket_factory=lambda *a, **k: ClosingSocket(),
+        socket_factory=lambda *a, **k: ClosingSocket([rtu_read_response(1, [0, 0])]),
     )
     driver.connect()
 
     with pytest.raises(N83624ConnectionError):
         driver.close()
     assert not driver.is_connected
+
+
+def test_connect_health_check_failure_raises_connection_error() -> None:
+    # Socket connects but never answers, so the status health check fails.
+    driver = N83624ModbusTcp(
+        "127.0.0.1",
+        7000,
+        send_delay_s=0,
+        retry_delay_s=0,
+        query_attempts=1,
+        socket_factory=lambda *a, **k: FakeStreamSocket([]),
+    )
+
+    with pytest.raises(N83624ConnectionError, match="health check"):
+        driver.connect()
+    assert not driver.is_connected
+
+
+class DrainableSocket:
+    """Fake socket with gettimeout/settimeout so _drain_input can be exercised."""
+
+    def __init__(self) -> None:
+        self.buffer: list[bytes] = [b"stale"]
+        self.timeout: float = 5.0
+        self.recv_count = 0
+
+    def gettimeout(self) -> float:
+        return self.timeout
+
+    def settimeout(self, value: float) -> None:
+        self.timeout = value
+
+    def recv(self, count: int) -> bytes:
+        del count
+        self.recv_count += 1
+        if self.timeout == 0.0:  # non-blocking drain mode
+            if self.buffer:
+                return self.buffer.pop(0)
+            raise BlockingIOError()
+        return b""
+
+
+def test_tcp_drain_input_discards_pending_bytes() -> None:
+    sock = DrainableSocket()
+    driver = N83624ModbusTcp(
+        "127.0.0.1",
+        7000,
+        send_delay_s=0,
+        retry_delay_s=0,
+        socket_factory=lambda *a, **k: sock,
+    )
+    driver.inst = sock  # mark connected directly
+
+    driver._drain_input()
+
+    assert sock.buffer == []
+    assert sock.timeout == 5.0  # original timeout restored
